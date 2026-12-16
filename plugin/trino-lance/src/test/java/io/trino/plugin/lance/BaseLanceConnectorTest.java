@@ -60,13 +60,17 @@ public abstract class BaseLanceConnectorTest
             case SUPPORTS_DROP_SCHEMA_CASCADE,
                     SUPPORTS_RENAME_SCHEMA -> false;
 
+            // Rename table (catalog entry moves, data stays) and rename column (Lance alter_columns)
+            case SUPPORTS_RENAME_COLUMN -> true;
+            // Not in single-level mode, where a table is a folder under the root
+            case SUPPORTS_RENAME_TABLE -> !getNamespaceTestConfig().isSingleLevelNs();
+            case SUPPORTS_RENAME_TABLE_ACROSS_SCHEMAS -> getNamespaceTestConfig().supportsCreateSchema()
+                    && !getNamespaceTestConfig().isSingleLevelNs();
+
             // Table modification operations - not supported
-            case SUPPORTS_RENAME_TABLE,
-                    SUPPORTS_RENAME_TABLE_ACROSS_SCHEMAS,
-                    SUPPORTS_ADD_COLUMN_WITH_POSITION,
+            case SUPPORTS_ADD_COLUMN_WITH_POSITION,
                     SUPPORTS_ADD_COLUMN_WITH_COMMENT,
                     SUPPORTS_ADD_COLUMN_NOT_NULL_CONSTRAINT,
-                    SUPPORTS_RENAME_COLUMN,
                     SUPPORTS_SET_COLUMN_TYPE -> false;
 
             // Row-level modification operations - supported via merge-on-read
@@ -154,6 +158,14 @@ public abstract class BaseLanceConnectorTest
     public void testCreateTableWithLongTableName()
     {
         // Lance uses file system paths, so very long table names exceed path limits
+        abort("Lance uses filesystem paths which have length limits");
+    }
+
+    @Test
+    @Override
+    public void testRenameTableToLongTableName()
+    {
+        // Same limit as testCreateTableWithLongTableName: names end up in paths and URLs
         abort("Lance uses filesystem paths which have length limits");
     }
 

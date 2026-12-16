@@ -102,6 +102,7 @@ public class LanceRuntime
     private final String root;
     private final boolean singleLevelNs;
     private final boolean nestedNamespaceEnabled;
+    private final LanceConfig.TableLocationMode tableLocationMode;
     private final Optional<List<String>> parentPrefix;
     private final Map<String, String> namespaceStorageOptions;
 
@@ -150,6 +151,7 @@ public class LanceRuntime
         // Initialize namespace level handling
         this.singleLevelNs = config.isSingleLevelNs();
         this.nestedNamespaceEnabled = config.isNestedNamespaceEnabled();
+        this.tableLocationMode = config.getTableLocationMode();
         if (singleLevelNs && nestedNamespaceEnabled) {
             throw new IllegalArgumentException("lance.single_level_ns and lance.nested-namespace-enabled cannot both be enabled");
         }
@@ -217,6 +219,19 @@ public class LanceRuntime
     public Optional<List<String>> getParentPrefix()
     {
         return parentPrefix;
+    }
+
+    /**
+     * The namespace's {@code root} property (directory namespace), if set.
+     */
+    public Optional<String> getRoot()
+    {
+        return Optional.ofNullable(root).map(r -> r.endsWith("/") ? r.substring(0, r.length() - 1) : r);
+    }
+
+    public LanceConfig.TableLocationMode getTableLocationMode()
+    {
+        return tableLocationMode;
     }
 
     public Map<String, String> getNamespaceStorageOptions()

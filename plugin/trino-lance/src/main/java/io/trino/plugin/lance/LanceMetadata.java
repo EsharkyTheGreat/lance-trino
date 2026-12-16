@@ -77,6 +77,7 @@ import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.lance.CommitBuilder;
 import org.lance.Dataset;
+import org.lance.DatasetNotFoundException;
 import org.lance.FragmentMetadata;
 import org.lance.ManifestSummary;
 import org.lance.ReadOptions;
@@ -84,9 +85,12 @@ import org.lance.Transaction;
 import org.lance.cleanup.CleanupPolicy;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.errors.NamespaceNotFoundException;
+import org.lance.namespace.errors.TableAlreadyExistsException;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.DeclareTableRequest;
 import org.lance.namespace.model.DeclareTableResponse;
+import org.lance.namespace.model.DeregisterTableRequest;
+import org.lance.namespace.model.DescribeNamespaceRequest;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
 import org.lance.namespace.model.DropNamespaceRequest;
@@ -95,6 +99,8 @@ import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
 import org.lance.namespace.model.ListTablesRequest;
 import org.lance.namespace.model.NamespaceExistsRequest;
+import org.lance.namespace.model.RegisterTableRequest;
+import org.lance.namespace.model.RenameTableRequest;
 import org.lance.operation.Append;
 import org.lance.operation.Operation;
 import org.lance.operation.Overwrite;
@@ -150,6 +156,7 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
@@ -913,12 +920,256 @@ public class LanceMetadata
 
         log.debug("dropTable: table=%s, path=%s", lanceTableHandle.getName(), tablePath);
 
+        // Before the catalog entry goes: storage options may come from describeTable
+        Map<String, String> storageOptions = getEffectiveStorageOptions(lanceTableHandle);
         DropTableRequest dropRequest = new DropTableRequest()
                 .id(tableId);
-        getNamespace().dropTable(dropRequest);
+        try {
+            getNamespace().dropTable(dropRequest);
+        }
+        catch (org.lance.namespace.errors.UnsupportedOperationException e) {
+            // e.g. Polaris: the namespace only keeps the entry, so remove it and then the dataset
+            log.debug("dropTable: %s, deregistering %s and deleting %s", e.getMessage(), tableId, tablePath);
+            getNamespace().deregisterTable(new DeregisterTableRequest().id(tableId));
+        }
+        // A namespace that only removed the entry (or a registered table it does not manage) leaves the data
+        if (tablePath != null && datasetExists(tablePath, storageOptions)) {
+            try {
+                Dataset.drop(tablePath, storageOptions);
+            }
+            catch (RuntimeException e) {
+                throw new TrinoException(GENERIC_INTERNAL_ERROR, format(
+                        "Table %s was removed from the catalog, but deleting its data at %s failed: %s",
+                        lanceTableHandle.getName(), tablePath, requireNonNullElse(e.getMessage(), e)), e);
+            }
+        }
 
         String userIdentity = session.getUser();
         runtime.invalidate(userIdentity, tablePath);
+    }
+
+    // ===== RENAME TABLE =====
+
+    /**
+     * Renames the catalog entry; the data stays where it is (a Lance dataset has no rename).
+     */
+    @Override
+    public void renameTable(ConnectorSession session, ConnectorTableHandle tableHandle, SchemaTableName newTableName)
+    {
+        LanceTableHandle table = (LanceTableHandle) tableHandle;
+        if (runtime.isSingleLevelNs()) {
+            // Tables are the folders under the root there: a rename would need a new folder name
+            throw new TrinoException(NOT_SUPPORTED, "This connector does not support renaming tables");
+        }
+        if (!schemaExists(newTableName.getSchemaName())) {
+            throw new TrinoException(NOT_SUPPORTED, "Schema " + newTableName.getSchemaName() + " not found");
+        }
+        if (resolveTable(newTableName).isPresent()) {
+            throw new TrinoException(ALREADY_EXISTS, "Table already exists: " + newTableName);
+        }
+        List<String> oldId = table.getTableId();
+        List<String> newId = runtime.getTableId(newTableName.getSchemaName(), newTableName.getTableName());
+        try {
+            getNamespace().renameTable(new RenameTableRequest()
+                    .id(oldId)
+                    .newNamespaceId(newId.subList(0, newId.size() - 1))
+                    .newTableName(newId.get(newId.size() - 1)));
+            runtime.invalidate(session.getUser(), table.getTablePath());
+            return;
+        }
+        catch (org.lance.namespace.errors.UnsupportedOperationException e) {
+            // e.g. Polaris (no rename for generic tables): register the new name, then remove the old one
+            log.debug("renameTable: %s; registering %s and deregistering %s", e.getMessage(), newId, oldId);
+        }
+        String location = getNamespace().describeTable(new DescribeTableRequest().id(oldId)).getLocation();
+        if (location == null) {
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, "Table " + table.getName() + " has no location in the catalog");
+        }
+        getNamespace().registerTable(new RegisterTableRequest().id(newId).location(registrableLocation(location)));
+        try {
+            getNamespace().deregisterTable(new DeregisterTableRequest().id(oldId));
+        }
+        catch (RuntimeException e) {
+            try {
+                getNamespace().deregisterTable(new DeregisterTableRequest().id(newId));
+            }
+            catch (RuntimeException undo) {
+                e.addSuppressed(undo);
+            }
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to rename " + table.getName() + ": " + requireNonNullElse(e.getMessage(), e), e);
+        }
+        runtime.invalidate(session.getUser(), table.getTablePath());
+    }
+
+    // ===== REGISTER / UNREGISTER (procedures) =====
+
+    /**
+     * {@code CALL <catalog>.system.register_table(schema, table, location)}: adds an existing Lance dataset
+     * to the catalog. {@code location} is absolute, or relative to {@code lance.root}.
+     */
+    public void registerTable(ConnectorSession session, String schemaName, String tableName, String location)
+    {
+        SchemaTableName name = new SchemaTableName(schemaName, tableName);
+        if (!schemaExists(schemaName)) {
+            throw new TrinoException(NOT_SUPPORTED, "Schema " + schemaName + " not found");
+        }
+        if (resolveTable(name).isPresent()) {
+            throw new TrinoException(ALREADY_EXISTS, "Table already exists: " + name);
+        }
+        String uri = absoluteLocation(location);
+        Map<String, String> storageOptions = runtime.getNamespaceStorageOptions();
+        if (!datasetExists(uri, storageOptions)) {
+            throw new TrinoException(NOT_SUPPORTED, "No Lance dataset at " + uri);
+        }
+        List<String> tableId = runtime.getTableId(schemaName, tableName);
+        getNamespace().registerTable(new RegisterTableRequest().id(tableId).location(registrableLocation(uri)));
+        log.info("Registered %s at %s", name, uri);
+    }
+
+    /**
+     * {@code CALL <catalog>.system.unregister_table(schema, table)}: removes the catalog entry, keeps the data.
+     */
+    public void unregisterTable(ConnectorSession session, String schemaName, String tableName)
+    {
+        SchemaTableName name = new SchemaTableName(schemaName, tableName);
+        ResolvedTable table = resolveTable(name).orElseThrow(() -> new TableNotFoundException(name));
+        getNamespace().deregisterTable(new DeregisterTableRequest().id(table.tableId()));
+        runtime.invalidate(session.getUser(), table.description().getLocation());
+        log.info("Unregistered %s (data kept at %s)", name, table.description().getLocation());
+    }
+
+    // ===== Table locations (lance.table-location=path) =====
+
+    /** A new table's dataset URI, and the location it is registered at (relative to lance.root for the directory namespace). */
+    private record NewTableLocation(String uri, String registerLocation) {}
+
+    /**
+     * {@code <namespace location>/<table>.lance} when the namespace has a {@code location} property (Polaris gives
+     * every namespace one), else {@code <root>/<namespace levels>/<table>.lance}.
+     */
+    private NewTableLocation newTableLocation(List<String> tableId)
+    {
+        List<String> namespaceId = tableId.subList(0, tableId.size() - 1);
+        String datasetName = tableId.get(tableId.size() - 1) + ".lance";
+        if (!namespaceId.isEmpty()) {
+            try {
+                Map<String, String> properties = getNamespace()
+                        .describeNamespace(new DescribeNamespaceRequest().id(namespaceId))
+                        .getProperties();
+                String location = properties == null ? null : properties.get("location");
+                if (location != null && !location.isBlank()) {
+                    String uri = trimTrailingSlash(location) + "/" + datasetName;
+                    return new NewTableLocation(uri, uri);
+                }
+            }
+            catch (RuntimeException e) {
+                log.debug("describeNamespace %s: %s", namespaceId, e.getMessage());
+            }
+        }
+        String root = runtime.getRoot().orElseThrow(() -> new TrinoException(NOT_SUPPORTED,
+                "lance.table-location=path needs a namespace with a 'location' property or lance.root"));
+        String relative = namespaceId.isEmpty() ? datasetName : String.join("/", namespaceId) + "/" + datasetName;
+        return new NewTableLocation(root + "/" + relative, relative);
+    }
+
+    /** Fails if a dataset is already at the location: it would be overwritten. */
+    private void requireNoDataset(SchemaTableName tableName, String uri, Map<String, String> storageOptions)
+    {
+        if (datasetExists(uri, storageOptions)) {
+            throw new TrinoException(ALREADY_EXISTS, format(
+                    "A Lance dataset already exists at %s; add it with CALL system.register_table('%s', '%s', '%s')",
+                    uri, tableName.getSchemaName(), tableName.getTableName(), uri));
+        }
+    }
+
+    private void registerNewTable(List<String> tableId, String uri, String registerLocation, Map<String, String> storageOptions)
+    {
+        try {
+            getNamespace().registerTable(new RegisterTableRequest().id(tableId).location(registerLocation));
+        }
+        catch (RuntimeException e) {
+            try {
+                Dataset.drop(uri, storageOptions);
+            }
+            catch (RuntimeException dropFailure) {
+                e.addSuppressed(dropFailure);
+            }
+            if (e instanceof TableAlreadyExistsException) {
+                throw new TrinoException(ALREADY_EXISTS, "Table already exists: " + String.join(".", tableId), e);
+            }
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, format("Failed to register %s at %s: %s",
+                    String.join(".", tableId), registerLocation, requireNonNullElse(e.getMessage(), e)), e);
+        }
+    }
+
+    private boolean datasetExists(String uri, Map<String, String> storageOptions)
+    {
+        ReadOptions readOptions = new ReadOptions.Builder().setStorageOptions(storageOptions).build();
+        try (Dataset ignored = Dataset.open().uri(uri).readOptions(readOptions).build()) {
+            return true;
+        }
+        catch (RuntimeException e) {
+            if (isNotFound(e)) {
+                return false;
+            }
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to check for a Lance dataset at " + uri + ": " + e.getMessage(), e);
+        }
+    }
+
+    private static boolean isNotFound(Throwable e)
+    {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            if (t instanceof DatasetNotFoundException) {
+                return true;
+            }
+            String message = t.getMessage();
+            if (message != null) {
+                String lower = message.toLowerCase(ENGLISH);
+                if (lower.contains("not found") || lower.contains("does not exist") || lower.contains("no such file")) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** {@code location} as an absolute URI: relative locations are under lance.root. */
+    private String absoluteLocation(String location)
+    {
+        if (location.contains("://") || location.startsWith("/")) {
+            return trimTrailingSlash(location);
+        }
+        String root = runtime.getRoot().orElseThrow(() -> new TrinoException(NOT_SUPPORTED,
+                "Relative location " + location + " needs lance.root"));
+        return root + "/" + trimTrailingSlash(location);
+    }
+
+    /**
+     * The location to register: relative to lance.root when under it (the directory namespace accepts nothing
+     * else), otherwise as given (Polaris keeps absolute locations).
+     */
+    private String registrableLocation(String location)
+    {
+        String trimmed = trimTrailingSlash(location);
+        Optional<String> root = runtime.getRoot();
+        if (root.isEmpty()) {
+            return trimmed;
+        }
+        for (String prefix : List.of(root.get(), "file://" + root.get())) {
+            if (trimmed.startsWith(prefix + "/")) {
+                return trimmed.substring(prefix.length() + 1);
+            }
+        }
+        return trimmed;
+    }
+
+    private static String trimTrailingSlash(String location)
+    {
+        String result = location;
+        while (result.endsWith("/")) {
+            result = result.substring(0, result.length() - 1);
+        }
+        return result;
     }
 
     // ===== CREATE TABLE =====
@@ -966,6 +1217,21 @@ public class LanceMetadata
         }
 
         List<String> tableId = runtime.getTableId(tableName.getSchemaName(), tableName.getTableName());
+        if (runtime.getTableLocationMode() == LanceConfig.TableLocationMode.PATH) {
+            NewTableLocation location = newTableLocation(tableId);
+            Map<String, String> storageOptions = runtime.getNamespaceStorageOptions();
+            requireNoDataset(tableName, location.uri(), storageOptions);
+            String fileFormatVersion = LanceTableProperties.getFileFormatVersion(tableMetadata.getProperties());
+            Schema arrowSchema = LancePageToArrowConverter.toArrowSchema(
+                    tableMetadata.getColumns(),
+                    blobColumns,
+                    vectorColumns,
+                    BlobUtils.useBlobV2(fileFormatVersion));
+            createEmptyDataset(location.uri(), arrowSchema, storageOptions, fileFormatVersion);
+            registerNewTable(tableId, location.uri(), location.registerLocation(), storageOptions);
+            log.debug("createTable: created empty table %s at %s", tableName, location.uri());
+            return;
+        }
         DeclareTableRequest declareTableRequest = new DeclareTableRequest()
                 .id(tableId);
         DeclareTableResponse createResponse = getNamespace().declareTable(declareTableRequest);
@@ -1013,6 +1279,8 @@ public class LanceMetadata
         boolean tableExisted;
         Map<String, String> storageOptions;
         String fileFormatVersion = null;
+        // Set for lance.table-location=path: the dataset is registered here once written (finishCreateTable)
+        String registerLocation = null;
 
         Optional<ResolvedTable> existingTable = resolveTable(tableName);
         if (existingTable.isPresent()) {
@@ -1025,6 +1293,16 @@ public class LanceMetadata
             tableExisted = true;
             storageOptions = storageOptionsFrom(resolvedTable.description());
             log.debug("beginCreateTable: replacing existing table at: %s", tablePath);
+        }
+        else if (runtime.getTableLocationMode() == LanceConfig.TableLocationMode.PATH) {
+            tableId = runtime.getTableId(tableName.getSchemaName(), tableName.getTableName());
+            tableExisted = false;
+            NewTableLocation location = newTableLocation(tableId);
+            storageOptions = runtime.getNamespaceStorageOptions();
+            requireNoDataset(tableName, location.uri(), storageOptions);
+            tablePath = location.uri();
+            registerLocation = location.registerLocation();
+            fileFormatVersion = requestedFileFormatVersion;
         }
         else {
             tableId = runtime.getTableId(tableName.getSchemaName(), tableName.getTableName());
@@ -1086,7 +1364,8 @@ public class LanceMetadata
                 replace,
                 tableExisted,
                 transactionId,
-                fileFormatVersion);
+                fileFormatVersion,
+                registerLocation);
     }
 
     @Override
@@ -1132,6 +1411,9 @@ public class LanceMetadata
         else {
             List<String> allFragmentsJson = collectFragmentsFromSlices(fragments);
             createDatasetWithFragments(handle.tablePath(), allFragmentsJson, arrowSchema, storageOptions);
+            if (handle.registerLocation() != null) {
+                registerNewTable(handle.tableId(), handle.tablePath(), handle.registerLocation(), storageOptions);
+            }
         }
 
         String userIdentity = session.getUser();
@@ -1195,7 +1477,8 @@ public class LanceMetadata
                 false,
                 true,
                 transactionId,
-                fileFormatVersion);
+                fileFormatVersion,
+                null);
     }
 
     @Override
@@ -1468,6 +1751,27 @@ public class LanceMetadata
         }
         catch (RuntimeException e) {
             throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to drop column: " + requireNonNullElse(e.getMessage(), e), e);
+        }
+        runtime.invalidate(userIdentity, tablePath);
+    }
+
+    @Override
+    public void renameColumn(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle source, String target)
+    {
+        if (target.getBytes(UTF_8).length > MAX_COLUMN_NAME_LENGTH) {
+            throw new TrinoException(NOT_SUPPORTED, "Column name is too long, maximum is %s bytes".formatted(MAX_COLUMN_NAME_LENGTH));
+        }
+        LanceTableHandle table = (LanceTableHandle) tableHandle;
+        LanceColumnHandle column = (LanceColumnHandle) source;
+        String tablePath = table.getTablePath();
+        String userIdentity = session.getUser();
+        Map<String, String> storageOptions = getStorageOptionsForTable(table.getTableId());
+
+        try (Dataset dataset = runtime.openDatasetDirect(userIdentity, tablePath, null, storageOptions)) {
+            dataset.alterColumns(List.of(new ColumnAlteration.Builder(column.name()).rename(target).build()));
+        }
+        catch (RuntimeException e) {
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to rename column: " + requireNonNullElse(e.getMessage(), e), e);
         }
         runtime.invalidate(userIdentity, tablePath);
     }

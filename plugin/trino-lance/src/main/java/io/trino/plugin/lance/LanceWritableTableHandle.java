@@ -40,7 +40,8 @@ public record LanceWritableTableHandle(
         boolean replace,
         boolean tableExisted,
         String transactionId,
-        String fileFormatVersion)
+        String fileFormatVersion,
+        String registerLocation)
         implements ConnectorInsertTableHandle, ConnectorOutputTableHandle
 {
     @JsonCreator
@@ -55,7 +56,8 @@ public record LanceWritableTableHandle(
             @JsonProperty("replace") boolean replace,
             @JsonProperty("tableExisted") boolean tableExisted,
             @JsonProperty("transactionId") String transactionId,
-            @JsonProperty("fileFormatVersion") String fileFormatVersion)
+            @JsonProperty("fileFormatVersion") String fileFormatVersion,
+            @JsonProperty("registerLocation") String registerLocation)
     {
         this.tableName = requireNonNull(tableName, "tableName is null");
         this.tablePath = requireNonNull(tablePath, "tablePath is null");
@@ -68,6 +70,7 @@ public record LanceWritableTableHandle(
         this.tableExisted = tableExisted;
         this.transactionId = transactionId;
         this.fileFormatVersion = fileFormatVersion; // nullable - if null, will use default
+        this.registerLocation = registerLocation; // nullable - set when CTAS registers the new dataset itself
     }
 
     @JsonProperty
@@ -162,5 +165,15 @@ public record LanceWritableTableHandle(
     public String fileFormatVersion()
     {
         return fileFormatVersion;
+    }
+
+    /**
+     * Where a new table is registered after CTAS writes it (lance.table-location=path); null otherwise.
+     */
+    @JsonProperty
+    @Override
+    public String registerLocation()
+    {
+        return registerLocation;
     }
 }

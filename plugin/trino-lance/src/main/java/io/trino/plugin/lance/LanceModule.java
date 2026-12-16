@@ -17,8 +17,10 @@ import com.google.inject.Binder;
 import com.google.inject.Module;
 import com.google.inject.Scopes;
 import com.google.inject.multibindings.Multibinder;
+import io.trino.plugin.lance.procedure.LanceRegisterTableProcedures;
 import io.trino.plugin.lance.procedure.LanceVacuumTableProcedure;
 import io.trino.spi.connector.TableProcedureMetadata;
+import io.trino.spi.procedure.Procedure;
 
 import static com.google.inject.multibindings.Multibinder.newSetBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
@@ -54,5 +56,8 @@ public class LanceModule
         // Procedures
         Multibinder<TableProcedureMetadata> tableProcedures = newSetBinder(binder, TableProcedureMetadata.class);
         tableProcedures.addBinding().toProvider(LanceVacuumTableProcedure.class).in(Scopes.SINGLETON);
+        Multibinder<Procedure> procedures = newSetBinder(binder, Procedure.class);
+        procedures.addBinding().toProvider(LanceRegisterTableProcedures.RegisterTable.class).in(Scopes.SINGLETON);
+        procedures.addBinding().toProvider(LanceRegisterTableProcedures.UnregisterTable.class).in(Scopes.SINGLETON);
     }
 }

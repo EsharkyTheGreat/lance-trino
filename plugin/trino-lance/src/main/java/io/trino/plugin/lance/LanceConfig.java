@@ -126,6 +126,38 @@ public class LanceConfig
         return this;
     }
 
+    /**
+     * Where CREATE TABLE puts a new table.
+     * <ul>
+     *   <li>{@code namespace} (default): the namespace implementation picks the location
+     *       ({@code declareTable}); the directory namespace uses hash-named folders.</li>
+     *   <li>{@code path}: the connector writes the dataset at
+     *       {@code <namespace location>/<table>.lance} (the namespace's {@code location} property,
+     *       e.g. a Polaris namespace) or {@code <root>/<namespace levels>/<table>.lance}, then
+     *       registers it ({@code registerTable}).</li>
+     * </ul>
+     */
+    public enum TableLocationMode
+    {
+        NAMESPACE,
+        PATH,
+    }
+
+    private TableLocationMode tableLocationMode = TableLocationMode.NAMESPACE;
+
+    public TableLocationMode getTableLocationMode()
+    {
+        return tableLocationMode;
+    }
+
+    @Config("lance.table-location")
+    @ConfigDescription("Where CREATE TABLE puts new tables: 'namespace' (namespace decides) or 'path' (<namespace levels>/<table>.lance, then registered)")
+    public LanceConfig setTableLocationMode(TableLocationMode tableLocationMode)
+    {
+        this.tableLocationMode = tableLocationMode;
+        return this;
+    }
+
     // ===== Read Configuration =====
 
     private int readBatchSize = 8192;

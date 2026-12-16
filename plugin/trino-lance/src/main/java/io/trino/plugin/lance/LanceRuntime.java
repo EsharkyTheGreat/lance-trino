@@ -66,6 +66,7 @@ import static io.trino.plugin.lance.LanceTableProperties.BLOB_COLUMNS;
 import static io.trino.plugin.lance.LanceTableProperties.VECTOR_COLUMNS;
 import static io.trino.spi.StandardErrorCode.INVALID_ARGUMENTS;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -100,6 +101,7 @@ public class LanceRuntime
     // Namespace configuration
     private final String root;
     private final boolean singleLevelNs;
+    private final boolean nestedNamespaceEnabled;
     private final Optional<List<String>> parentPrefix;
     private final Map<String, String> namespaceStorageOptions;
 
@@ -142,11 +144,15 @@ public class LanceRuntime
         }
 
         // Initialize namespace
-        this.namespace = LanceNamespace.connect(impl, properties, allocator);
+        this.namespace = LanceNamespace.connect(resolveImpl(impl), properties, allocator);
         this.root = properties.get("root");
 
         // Initialize namespace level handling
         this.singleLevelNs = config.isSingleLevelNs();
+        this.nestedNamespaceEnabled = config.isNestedNamespaceEnabled();
+        if (singleLevelNs && nestedNamespaceEnabled) {
+            throw new IllegalArgumentException("lance.single_level_ns and lance.nested-namespace-enabled cannot both be enabled");
+        }
         String parent = config.getParent();
         if (parent != null && !parent.isEmpty()) {
             this.parentPrefix = Optional.of(Arrays.asList(parent.split("\\$")));
@@ -230,8 +236,53 @@ public class LanceRuntime
         if (singleLevelNs) {
             return Collections.emptyList();
         }
-        List<String> namespaceId = List.of(schema);
-        return addParentPrefix(namespaceId);
+        return addParentPrefix(schemaLevels(schema));
+    }
+
+    /**
+     * Short names of the lance-namespace-impls implementations. lance-namespace-core only knows
+     * "dir" and "rest"; the others resolve here when their class is on the plugin's classpath
+     * (polaris ships with the plugin; glue, hive2, hive3, unity and iceberg need their jars added).
+     */
+    static final Map<String, String> IMPL_SHORT_NAMES = Map.of(
+            "polaris", "org.lance.namespace.polaris.PolarisNamespace",
+            "glue", "org.lance.namespace.glue.GlueNamespace",
+            "hive2", "org.lance.namespace.hive2.Hive2Namespace",
+            "hive3", "org.lance.namespace.hive3.Hive3Namespace",
+            "unity", "org.lance.namespace.unity.UnityNamespace",
+            "iceberg", "org.lance.namespace.iceberg.IcebergNamespace");
+
+    static String resolveImpl(String impl)
+    {
+        String className = IMPL_SHORT_NAMES.get(impl);
+        if (className == null) {
+            return impl;
+        }
+        try {
+            Class.forName(className, false, LanceRuntime.class.getClassLoader());
+        }
+        catch (ClassNotFoundException e) {
+            throw new IllegalArgumentException(format(
+                    "lance.impl=%s needs %s, which is not on the Lance plugin's classpath: add the lance-namespace-%s jar to the plugin directory",
+                    impl, className, impl));
+        }
+        return className;
+    }
+
+    /**
+     * Namespace levels of a Trino schema: split on "." when nested namespaces are enabled.
+     */
+    private List<String> schemaLevels(String schema)
+    {
+        if (nestedNamespaceEnabled) {
+            return Arrays.asList(schema.split("\\.", -1));
+        }
+        return List.of(schema);
+    }
+
+    public boolean isNestedNamespaceEnabled()
+    {
+        return nestedNamespaceEnabled;
     }
 
     /**
@@ -257,7 +308,7 @@ public class LanceRuntime
             tableId.addAll(parentPrefix.get());
         }
         if (!singleLevelNs) {
-            tableId.add(schemaName);
+            tableId.addAll(schemaLevels(schemaName));
         }
         tableId.add(tableName);
         return tableId;
